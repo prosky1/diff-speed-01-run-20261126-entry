@@ -1,5 +1,5 @@
-// Driver: read the case list, answer every case with run() from solve.js,
-// write the answers back in the same order.
+// Harness driver: read the case list, answer every case with run() from
+// solve.js, write the answers back in the same order.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setFlagsFromString } from 'node:v8';
