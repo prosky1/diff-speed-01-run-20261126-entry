@@ -1,60 +1,157 @@
 // Faster drop-in for makefun-diff 1.0.0: run({ old, new }) returns the same
 // patch string, byte for byte, for every input.
 //
-// Method: cut both texts into lines (a line ends right after its "\n"; a
-// trailing fragment without one is a line too), intern lines to integer
-// ids, keep the longest common prefix and then the longest common suffix
-// of what remains, and run Myers's greedy furthest-reaching search on the
-// middle exactly as specified: on each diagonal the path reaching furthest
-// into the old text wins, a deletion wins ties against an insertion, moves
-// past either end are not candidates, and every run of equal lines is
-// followed as far as it goes.
+// Method: scan both texts into line ranges (start offsets, no per-line
+// substring objects), intern ranges to integer ids with a custom
+// open-addressing hash table over the raw code units, keep the longest
+// common prefix and then the longest common suffix of what remains, and
+// run Myers's greedy furthest-reaching search on the middle exactly as
+// specified (furthest into the old text wins, deletion wins ties, moves
+// past either end are not candidates, every equal run followed fully).
 //
-// Speed comes from three exactness-preserving devices:
-//  1. An upper bound dub on the middle's edit distance, from aligning the
-//     lines that occur once in both middles (a longest increasing
-//     subsequence of those unique pairs) and solving each gap between
-//     consecutive anchors exactly. Any alignment bounds the optimum, so
-//     dub >= D always.
-//  2. Banding: at step d only diagonals within (dub - d) of the target
-//     diagonal can still finish within dub edits, so the search visits
-//     about dub^2/4 cells instead of D^2/2, with identical furthest-reach
-//     values on every visited diagonal (the band is closed under
-//     predecessors, and the winning path never leaves it).
-//  3. All search rows live in one flat Int32Array with guard slots, snakes
-//     run against sentinel ids so the inner loop needs no bounds checks,
-//     and the winning path is backtracked from the stored rows with the
-//     same deletion-wins comparison the forward pass used.
+// Speed devices (all exactness-preserving):
+//  1. Lines are ranges into the original strings; hashing and equality
+//     work on code units in place. Only lines the patch actually prints
+//     are ever sliced out.
+//  2. An upper bound dub on the middle's edit distance, from aligning
+//     the lines that occur once in both middles (LIS of those unique
+//     pairs) and solving each gap between consecutive anchors exactly.
+//  3. Banding: at step d only diagonals within (dub - d) of the target
+//     diagonal can still finish within dub edits.
+//  4. Search rows in one flat Int32Array with guard slots and sentinel
+//     ids; the winning path is backtracked with the same comparison.
 
 const KEEP = 0;
 const DEL = 1;
 const INS = 2;
 const CONTEXT = 3;
 
-// Cut a text into lines: every line ends right after its "\n" when it has
-// one; a trailing fragment without "\n" is a line of its own. Empty text
-// yields no lines at all.
-function cutLines(text) {
-  const lines = [];
+// Line start offsets of a text: a line ends right after its "\n"; a
+// trailing fragment without one is a line too. Empty text: no lines.
+// Returns starts (length count+1, last entry = text.length sentinel end
+// of the final line) — line i spans [starts[i], starts[i+1]).
+let scanBufA = new Int32Array(1024);
+let scanBufB = new Int32Array(1024);
+
+function scanLines(text, which) {
+  let starts = which === 0 ? scanBufA : scanBufB;
+  let count = 0;
   let from = 0;
-  let nl = text.indexOf('\n', from);
-  while (nl !== -1) {
-    lines.push(text.slice(from, nl + 1));
-    from = nl + 1;
-    nl = text.indexOf('\n', from);
+  const len = text.length;
+  while (from < len) {
+    if (count + 1 >= starts.length) {
+      const ns = new Int32Array(starts.length * 2);
+      ns.set(starts);
+      starts = ns;
+      if (which === 0) scanBufA = ns; else scanBufB = ns;
+    }
+    starts[count++] = from;
+    const nl = text.indexOf('\n', from);
+    from = nl === -1 ? len : nl + 1;
   }
-  if (from < text.length) lines.push(text.slice(from));
-  return lines;
+  starts[count] = len;
+  return { starts, count };
 }
 
-// Scratch rows for editDistance, reused across calls (fully overwritten
-// over the used range on every call).
+// FNV-1a over the first 16 code units of text[s..e) plus the length, as
+// a signed 32-bit int. Prefix-only hashing is safe: hash hits are always
+// verified code unit by code unit before ids are shared.
+function hashRange(text, s, e) {
+  let h = 0x811c9dc5;
+  const stop = e - s > 16 ? s + 16 : e;
+  for (let i = s; i < stop; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  h ^= e - s;
+  h = Math.imul(h, 0x01000193);
+  return h | 0;
+}
+
+function rangesEqual(t1, s1, t2, s2, len) {
+  for (let i = 0; i < len; i++) {
+    if (t1.charCodeAt(s1 + i) !== t2.charCodeAt(s2 + i)) return false;
+  }
+  return true;
+}
+
+// Reusable intern buffers, grown as needed; only the used prefix is
+// rewritten per call (occupied is refilled, the rest is write-before-read
+// through the occupied flags).
+let tabHashBuf = new Int32Array(1024);
+let tabIdBuf = new Int32Array(1024);
+let occupiedBuf = new Uint8Array(1024);
+let repSrcBuf = new Uint8Array(1024);
+let repStartBuf = new Int32Array(1024);
+let repLenBuf = new Int32Array(1024);
+let aIdsBuf = new Int32Array(1024);
+let bIdsBuf = new Int32Array(1024);
+
+// Intern every line range of both texts to small integer ids; id equality
+// is line equality (hash hits are verified code unit by code unit).
+function internAll(textA, startsA, countA, textB, startsB, countB) {
+  let size = 1024;
+  while (size < (countA + countB) * 2) size *= 2;
+  const mask = size - 1;
+  if (tabHashBuf.length < size) {
+    tabHashBuf = new Int32Array(size * 2);
+    tabIdBuf = new Int32Array(size * 2);
+    occupiedBuf = new Uint8Array(size * 2);
+  }
+  const tabHash = tabHashBuf;
+  const tabId = tabIdBuf;
+  const occupied = occupiedBuf;
+  occupied.fill(0, 0, size);
+  const maxIds = countA + countB;
+  if (repSrcBuf.length < maxIds) {
+    repSrcBuf = new Uint8Array(maxIds * 2);
+    repStartBuf = new Int32Array(maxIds * 2);
+    repLenBuf = new Int32Array(maxIds * 2);
+  }
+  const repSrc = repSrcBuf;
+  const repStart = repStartBuf;
+  const repLen = repLenBuf;
+  let distinct = 0;
+  if (aIdsBuf.length < countA) aIdsBuf = new Int32Array(countA * 2);
+  if (bIdsBuf.length < countB) bIdsBuf = new Int32Array(countB * 2);
+  const aIds = aIdsBuf;
+  const bIds = bIdsBuf;
+
+  const intern = (text, s, e, src) => {
+    const len = e - s;
+    const h = hashRange(text, s, e);
+    let idx = h & mask;
+    while (occupied[idx]) {
+      if (tabHash[idx] === h) {
+        const id = tabId[idx];
+        if (repLen[id] === len) {
+          const rt = repSrc[id] === 0 ? textA : textB;
+          if (rangesEqual(text, s, rt, repStart[id], len)) return id;
+        }
+      }
+      idx = (idx + 1) & mask;
+    }
+    const id = distinct++;
+    occupied[idx] = 1;
+    tabHash[idx] = h;
+    tabId[idx] = id;
+    repSrc[id] = src;
+    repStart[id] = s;
+    repLen[id] = len;
+    return id;
+  };
+
+  for (let i = 0; i < countA; i++) aIds[i] = intern(textA, startsA[i], startsA[i + 1], 0);
+  for (let i = 0; i < countB; i++) bIds[i] = intern(textB, startsB[i], startsB[i + 1], 1);
+  return { aIds, bIds, distinct };
+}
+
+// Scratch rows for editDistance, reused across calls.
 let scratchA = new Int32Array(1024);
 let scratchB = new Int32Array(1024);
 
-// Exact edit distance (deletions + insertions) between id slices
-// A[a0..a0+na) and B[b0..b0+nb), by two-row Myers search. Used only for
-// the small gaps between anchors and as a fallback bound.
+// Exact edit distance (deletions + insertions) between id slices, by
+// two-row Myers search. Used only for small gaps and as a fallback bound.
 function editDistance(A, a0, na, B, b0, nb) {
   if (na === 0) return nb;
   if (nb === 0) return na;
@@ -106,44 +203,75 @@ function editDistance(A, a0, na, B, b0, nb) {
   return maxD;
 }
 
-// Upper bound on the middle's edit distance: match the longest increasing
-// subsequence of the pairs of lines occurring once in both middles, then
-// add the exact edit distance of every gap between consecutive anchors.
-// Returns na + nb (no useful bound) when the gaps are too large to solve
-// cheaply; the bound is valid either way.
+// Upper bound on the middle's edit distance via unique-line LIS anchors
+// plus exact gap distances. Valid either way; na + nb when gaps are big.
+// Also returns the anchor pairs (middle coordinates) for the potential
+// bound used by the search.
+// Reusable bound buffers, grown as needed; the used prefix is fully
+// rewritten per call.
+let cntABuf = new Int32Array(1024);
+let cntBBuf = new Int32Array(1024);
+let posABuf = new Int32Array(1024);
+let pjBuf = new Int32Array(1024);
+let piBuf = new Int32Array(1024);
+let tailsBuf = new Int32Array(1024);
+let tailsPBuf = new Int32Array(1024);
+let parentBuf = new Int32Array(1024);
+let anchIBuf = new Int32Array(1024);
+let anchJBuf = new Int32Array(1024);
+let isAnchABuf = new Uint8Array(1024);
+let isAnchBBuf = new Uint8Array(1024);
+let movedAPrefBuf = new Int32Array(1024);
+let movedBPrefBuf = new Int32Array(1024);
+let isRestBuf = new Uint8Array(1024);
+let heavyIdxBuf = new Int32Array(1024);
+const heavyPrefABuf = [];
+const heavyPrefBBuf = [];
+
 function anchorUpperBound(A, a0, na, B, b0, nb, distinct) {
-  const cntA = new Int32Array(distinct);
-  const cntB = new Int32Array(distinct);
+  if (cntABuf.length < distinct) {
+    cntABuf = new Int32Array(distinct * 2);
+    cntBBuf = new Int32Array(distinct * 2);
+    posABuf = new Int32Array(distinct * 2);
+    isRestBuf = new Uint8Array(distinct * 2);
+  }
+  const cntA = cntABuf;
+  const cntB = cntBBuf;
+  cntA.fill(0, 0, distinct);
+  cntB.fill(0, 0, distinct);
   for (let i = 0; i < na; i++) cntA[A[a0 + i]]++;
   for (let j = 0; j < nb; j++) cntB[B[b0 + j]]++;
-  const posA = new Int32Array(distinct).fill(-1);
+  const posA = posABuf;
+  posA.fill(-1, 0, distinct);
   for (let i = 0; i < na; i++) {
     const id = A[a0 + i];
     if (cntA[id] === 1 && cntB[id] === 1) posA[id] = i;
   }
-  // Unique pairs in new-text order.
-  let cap = 1024;
-  let pj = new Int32Array(cap);
-  let pi = new Int32Array(cap);
+  const pairCap = na < nb ? na : nb;
+  if (pjBuf.length < pairCap) {
+    pjBuf = new Int32Array(pairCap * 2);
+    piBuf = new Int32Array(pairCap * 2);
+    tailsBuf = new Int32Array(pairCap * 2);
+    tailsPBuf = new Int32Array(pairCap * 2);
+    parentBuf = new Int32Array(pairCap * 2);
+    anchIBuf = new Int32Array(pairCap * 2);
+    anchJBuf = new Int32Array(pairCap * 2);
+  }
+  const pj = pjBuf;
+  const pi = piBuf;
   let np = 0;
   for (let j = 0; j < nb; j++) {
     const i = posA[B[b0 + j]];
     if (i >= 0) {
-      if (np === cap) {
-        const ncap = cap * 2;
-        const npj = new Int32Array(ncap); npj.set(pj); pj = npj;
-        const npi = new Int32Array(ncap); npi.set(pi); pi = npi;
-        cap = ncap;
-      }
       pj[np] = j;
       pi[np] = i;
       np++;
     }
   }
-  // Longest strictly increasing subsequence of pi (all values distinct).
-  const tails = new Int32Array(np);
-  const tailsP = new Int32Array(np);
-  const parent = new Int32Array(np).fill(-1);
+  const tails = tailsBuf;
+  const tailsP = tailsPBuf;
+  const parent = parentBuf;
+  parent.fill(-1, 0, np);
   let tlen = 0;
   for (let p = 0; p < np; p++) {
     const v = pi[p];
@@ -158,8 +286,8 @@ function anchorUpperBound(A, a0, na, B, b0, nb, distinct) {
     tailsP[lo] = p;
     if (lo === tlen) tlen++;
   }
-  const anchI = new Int32Array(tlen);
-  const anchJ = new Int32Array(tlen);
+  const anchI = anchIBuf;
+  const anchJ = anchJBuf;
   if (tlen > 0) {
     let p = tailsP[tlen - 1];
     for (let t = tlen - 1; t >= 0; t--) {
@@ -168,6 +296,93 @@ function anchorUpperBound(A, a0, na, B, b0, nb, distinct) {
       p = parent[p];
     }
   }
+  // Bound data for the potential cut: partition lines into anchors,
+  // moved (unique in both, not in the LIS), heavy (repeated in either
+  // text), and one-sided (never matchable). Prefix counts and occurrence
+  // lists let the search upper-bound any suffix LCS per query.
+  if (isAnchABuf.length < na) isAnchABuf = new Uint8Array(na * 2);
+  if (isAnchBBuf.length < nb) isAnchBBuf = new Uint8Array(nb * 2);
+  const isAnchA = isAnchABuf;
+  const isAnchB = isAnchBBuf;
+  isAnchA.fill(0, 0, na);
+  isAnchB.fill(0, 0, nb);
+  for (let t = 0; t < tlen; t++) { isAnchA[anchI[t]] = 1; isAnchB[anchJ[t]] = 1; }
+  if (movedAPrefBuf.length < na + 1) movedAPrefBuf = new Int32Array((na + 1) * 2);
+  if (movedBPrefBuf.length < nb + 1) movedBPrefBuf = new Int32Array((nb + 1) * 2);
+  const combAPref = movedAPrefBuf;
+  const combBPref = movedBPrefBuf;
+  // Repeated ids split into heavy (per-id prefix counts) and rest
+  // (counted in bulk with the moved lines); one-sided ids never match
+  // and are excluded.
+  const heavyIds = [];
+  const isRest = isRestBuf;
+  isRest.fill(0, 0, distinct);
+  for (let id = 0; id < distinct; id++) {
+    if (cntA[id] === 0 || cntB[id] === 0) continue;
+    if (cntA[id] === 1 && cntB[id] === 1) continue;
+    if (cntA[id] + cntB[id] >= 16) heavyIds.push(id);
+    else isRest[id] = 1;
+  }
+  combAPref[0] = 0;
+  for (let i = 0; i < na; i++) {
+    const id = A[a0 + i];
+    combAPref[i + 1] = combAPref[i] + ((!isAnchA[i] && cntA[id] === 1 && cntB[id] === 1) || isRest[id] ? 1 : 0);
+  }
+  combBPref[0] = 0;
+  for (let j = 0; j < nb; j++) {
+    const id = B[b0 + j];
+    combBPref[j + 1] = combBPref[j] + ((!isAnchB[j] && cntA[id] === 1 && cntB[id] === 1) || isRest[id] ? 1 : 0);
+  }
+  // Heavy prefix counts in reused buffers (one row per heavy id), built
+  // from occurrence positions with segment fills.
+  while (heavyPrefABuf.length < heavyIds.length) {
+    heavyPrefABuf.push(new Int32Array(1024));
+    heavyPrefBBuf.push(new Int32Array(1024));
+  }
+  const heavyPrefA = heavyPrefABuf;
+  const heavyPrefB = heavyPrefBBuf;
+  if (heavyIdxBuf.length < distinct) heavyIdxBuf = new Int32Array(distinct * 2);
+  const heavyIdxOf = heavyIdxBuf;
+  heavyIdxOf.fill(-1, 0, distinct);
+  for (let h = 0; h < heavyIds.length; h++) heavyIdxOf[heavyIds[h]] = h;
+  const occA = heavyIds.map((hid) => new Int32Array(cntA[hid]));
+  const occB = heavyIds.map((hid) => new Int32Array(cntB[hid]));
+  const fillA = new Int32Array(heavyIds.length);
+  const fillB = new Int32Array(heavyIds.length);
+  for (let i = 0; i < na; i++) {
+    const h = heavyIdxOf[A[a0 + i]];
+    if (h >= 0) occA[h][fillA[h]++] = i;
+  }
+  for (let j = 0; j < nb; j++) {
+    const h = heavyIdxOf[B[b0 + j]];
+    if (h >= 0) occB[h][fillB[h]++] = j;
+  }
+  for (let h = 0; h < heavyIds.length; h++) {
+    if (heavyPrefA[h].length < na + 1) heavyPrefA[h] = new Int32Array((na + 1) * 2);
+    if (heavyPrefB[h].length < nb + 1) heavyPrefB[h] = new Int32Array((nb + 1) * 2);
+    const pa = heavyPrefA[h];
+    const pb = heavyPrefB[h];
+    let prev = 0;
+    let cnt = 0;
+    for (let t = 0; t < occA[h].length; t++) {
+      const p = occA[h][t];
+      pa.fill(cnt, prev, p + 1);
+      cnt++;
+      prev = p + 1;
+    }
+    pa.fill(cnt, prev, na + 1);
+    prev = 0;
+    cnt = 0;
+    for (let t = 0; t < occB[h].length; t++) {
+      const p = occB[h][t];
+      pb.fill(cnt, prev, p + 1);
+      cnt++;
+      prev = p + 1;
+    }
+    pb.fill(cnt, prev, nb + 1);
+  }
+  const boundData = { anchI, anchJ, tlen, combAPref, combBPref, heavyPrefA, heavyPrefB, heavyN: heavyIds.length };
+
   let work = 0;
   let dub = 0;
   let prevI = -1;
@@ -178,12 +393,12 @@ function anchorUpperBound(A, a0, na, B, b0, nb, distinct) {
     const sa = ai - prevI - 1;
     const sb = aj - prevJ - 1;
     work += (sa + sb) * (sa + sb);
-    if (work > 4_000_000) return na + nb;
+    if (work > 4_000_000) return { dub: na + nb, boundData };
     dub += editDistance(A, a0 + prevI + 1, sa, B, b0 + prevJ + 1, sb);
     prevI = ai;
     prevJ = aj;
   }
-  return dub;
+  return { dub, boundData };
 }
 
 // Reusable search buffers, grown as needed and fully rewritten per call.
@@ -191,20 +406,48 @@ let vBuf = new Int32Array(1024);
 let offBuf = new Int32Array(1024);
 let loBuf = new Int32Array(1024);
 let wBuf = new Int32Array(1024);
+let cLoBuf = new Int32Array(1024);
+let cHiBuf = new Int32Array(1024);
 
-// Banded Myers search on the middle slices A[a0..a0+na), B[b0..b0+nb).
-// Positions are counts: x old lines and y new lines consumed, diagonal
-// k = x - y. Row d stores the furthest x on each band diagonal after its
-// snake, or -1 when no path of d edits reaches it. Returns the edit runs
-// as [kind, count] pairs, oldest first.
-function middleRuns(A, a0, na, B, b0, nb, dub) {
-  // Sentinel-terminated copies so snakes stop without bounds checks:
-  // real ids are >= 0, the sentinels -1 and -2 differ from them and from
-  // each other.
-  const a = new Int32Array(na + 1);
+// Banded Myers search on the middle slices, with an exact potential cut:
+// a frontier point (x, y) reached with d edits is dead when even the
+// optimistic remaining progress cannot reach (n, m) within the bound:
+//   x + (dub - d) + LCSbound(x, y) < n   (or the same for y < m)
+// where LCSbound(x, y) = anchors fully inside the suffix + min(non-anchor
+// A suffix, non-anchor B suffix) upper-bounds the true suffix LCS (anchor
+// lines are unique in both texts, so they can only match their pair, and
+// non-anchor lines can only match non-anchor lines). Deadness propagates
+// to successors, so each row is only computed over the live diagonal
+// range (plus one diagonal of slack on each side). The greedy path never
+// passes through a dead point, and backtrack comparisons at path points
+// are unaffected (a dead predecessor can never be the winning one), so
+// the script is identical to the uncut search. Returns edit runs as
+// [kind, count] pairs, oldest first.
+let aCopyBuf = new Int32Array(1024);
+let bCopyBuf = new Int32Array(1024);
+
+// Hand-assembled WASM forward search (same banded Myers + potential cut
+// as the JS loop in middleRuns); the JS loop remains as fallback.
+const WASM_B64 = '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';
+let wasmSearch = null;
+let wasmMem = null;
+try {
+  const bytes = Uint8Array.from(atob(WASM_B64), (c) => c.charCodeAt(0));
+  const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+  wasmSearch = inst.exports.search;
+  wasmMem = inst.exports.mem;
+} catch {
+  wasmSearch = null;
+  wasmMem = null;
+}
+
+function middleRuns(A, a0, na, B, b0, nb, dub, boundData) {
+  if (aCopyBuf.length < na + 1) aCopyBuf = new Int32Array((na + 1) * 2);
+  if (bCopyBuf.length < nb + 1) bCopyBuf = new Int32Array((nb + 1) * 2);
+  const a = aCopyBuf;
   a.set(A.subarray(a0, a0 + na));
   a[na] = -1;
-  const b = new Int32Array(nb + 1);
+  const b = bCopyBuf;
   b.set(B.subarray(b0, b0 + nb));
   b[nb] = -2;
   const n = na;
@@ -214,15 +457,14 @@ function middleRuns(A, a0, na, B, b0, nb, dub) {
   const minDub = kStar >= 0 ? kStar : -kStar;
   if (dub < minDub) dub = minDub;
 
-  // Row layout in the flat buffer: [guard][cells][guard][guard] per row,
-  // offsets[d] at the first cell. Guard slots hold -1 so predecessor
-  // reads just outside a row need no range checks.
   const layout = (bound) => {
     if (offBuf.length < bound + 2) {
       const nc = (bound + 2) * 2;
       offBuf = new Int32Array(nc);
       loBuf = new Int32Array(nc);
       wBuf = new Int32Array(nc);
+      cLoBuf = new Int32Array(nc);
+      cHiBuf = new Int32Array(nc);
     }
     let total = 1;
     for (let d = 0; d <= bound; d++) {
@@ -241,15 +483,16 @@ function middleRuns(A, a0, na, B, b0, nb, dub) {
   };
   let total = layout(dub);
   if (total > 96_000_000) {
-    // Bound too loose to store: tighten it to the exact distance first.
     dub = editDistance(A, a0, na, B, b0, nb);
     total = layout(dub);
   }
   const offsets = offBuf;
   const kLos = loBuf;
   const widths = wBuf;
+  const cLos = cLoBuf;
+  const cHis = cHiBuf;
   if (vBuf.length < total) vBuf = new Int32Array(total * 2);
-  const V = vBuf;
+  let V = vBuf;
   for (let d = 0; d <= dub; d++) {
     const o = offsets[d];
     V[o - 1] = -1;
@@ -257,30 +500,100 @@ function middleRuns(A, a0, na, B, b0, nb, dub) {
     V[o + widths[d] + 1] = -1;
   }
 
+  const bd = boundData;
+
   let foundD = -1;
   let foundK = 0;
   let foundX = 0;
+  let wasmDone = false;
+  if (wasmSearch !== null && bd !== null && bd !== undefined && total <= 40_000_000) {
+    try {
+      const tlen = bd.tlen;
+      const heavyN = bd.heavyN;
+      const strideA = na + 1;
+      const strideB = nb + 1;
+      const resPtr = 0;
+      const aPtr = 16;
+      const bPtr = aPtr + strideA * 4;
+      const vPtr = bPtr + strideB * 4;
+      const offPtr = vPtr + total * 4;
+      const loPtr = offPtr + (dub + 2) * 4;
+      const wPtr = loPtr + (dub + 2) * 4;
+      const cLoPtr = wPtr + (dub + 2) * 4;
+      const cHiPtr = cLoPtr + (dub + 2) * 4;
+      const anchIPtr = cHiPtr + (dub + 2) * 4;
+      const anchJPtr = anchIPtr + tlen * 4;
+      const movedAPtr = anchJPtr + tlen * 4;
+      const movedBPtr = movedAPtr + strideA * 4;
+      const heavyAPtr = movedBPtr + strideB * 4;
+      const heavyBPtr = heavyAPtr + heavyN * strideA * 4;
+      const endPtr = heavyBPtr + heavyN * strideB * 4;
+      const pages = Math.ceil(endPtr / 65536);
+      const curPages = wasmMem.buffer.byteLength / 65536;
+      if (pages > curPages) wasmMem.grow(pages - curPages);
+      const mem = new Int32Array(wasmMem.buffer);
+      mem.set(a.subarray(0, na + 1), aPtr >> 2);
+      mem.set(b.subarray(0, nb + 1), bPtr >> 2);
+      mem.set(offsets.subarray(0, dub + 2), offPtr >> 2);
+      mem.set(kLos.subarray(0, dub + 1), loPtr >> 2);
+      mem.set(widths.subarray(0, dub + 1), wPtr >> 2);
+      mem.set(bd.anchI.subarray(0, tlen), anchIPtr >> 2);
+      mem.set(bd.anchJ.subarray(0, tlen), anchJPtr >> 2);
+      mem.set(bd.combAPref.subarray(0, na + 1), movedAPtr >> 2);
+      mem.set(bd.combBPref.subarray(0, nb + 1), movedBPtr >> 2);
+      for (let h = 0; h < heavyN; h++) {
+        mem.set(bd.heavyPrefA[h].subarray(0, na + 1), (heavyAPtr >> 2) + h * strideA);
+        mem.set(bd.heavyPrefB[h].subarray(0, nb + 1), (heavyBPtr >> 2) + h * strideB);
+      }
+      const wv = mem.subarray(vPtr >> 2, (vPtr >> 2) + total);
+      for (let d = 0; d <= dub; d++) {
+        const o = offsets[d];
+        wv[o - 1] = -1;
+        wv[o + widths[d]] = -1;
+        wv[o + widths[d] + 1] = -1;
+      }
+      wasmSearch(n, m, dub, tlen, heavyN, aPtr, bPtr, vPtr, offPtr, loPtr, wPtr, cLoPtr, cHiPtr, anchIPtr, anchJPtr, movedAPtr, movedBPtr, heavyAPtr, heavyBPtr, strideA, strideB, resPtr);
+      foundD = mem[0];
+      foundK = mem[1];
+      foundX = mem[2];
+      cLos.set(mem.subarray(cLoPtr >> 2, (cLoPtr >> 2) + dub + 1));
+      cHis.set(mem.subarray(cHiPtr >> 2, (cHiPtr >> 2) + dub + 1));
+      V = wv;
+      wasmDone = true;
+    } catch {
+      wasmDone = false;
+    }
+  }
+  if (!wasmDone) {
+  let liveLo = 0;
+  let liveHi = 0;
   {
     let x = 0;
     let y = 0;
     while (a[x] === b[y]) { x++; y++; }
     V[offsets[0]] = x;
+    cLos[0] = 0;
+    cHis[0] = 0;
     if (x === n && y === m) { foundD = 0; foundK = 0; foundX = x; }
   }
   for (let d = 1; d <= dub && foundD < 0; d++) {
-    const lo = kLos[d];
-    const w = widths[d];
+    const bandLo = kLos[d];
+    const bandHi = bandLo + 2 * (widths[d] - 1);
+    let rangeLo = liveLo - 1;
+    if (rangeLo < bandLo) rangeLo = bandLo;
+    if (((rangeLo - d) & 1) !== 0) rangeLo++;
+    let rangeHi = liveHi + 1;
+    if (rangeHi > bandHi) rangeHi = bandHi;
+    if (((rangeHi - d) & 1) !== 0) rangeHi--;
     const rowOff = offsets[d];
     const prevOff = offsets[d - 1];
-    const prevLo = kLos[d - 1];
-    let delIdx = (lo - 1 - prevLo) >> 1;
-    let insIdx = (lo + 1 - prevLo) >> 1;
-    let k = lo;
-    for (let idx = 0; idx < w; idx++, k += 2, delIdx++, insIdx++) {
+    const prevBandLo = kLos[d - 1];
+    let delIdx = (rangeLo - 1 - prevBandLo) >> 1;
+    let insIdx = (rangeLo + 1 - prevBandLo) >> 1;
+    let k = rangeLo;
+    for (let idx = (rangeLo - bandLo) >> 1; k <= rangeHi; idx++, k += 2, delIdx++, insIdx++) {
       const delPrev = V[prevOff + delIdx];
       const insPrev = V[prevOff + insIdx];
-      // Deletion candidate reaches delPrev + 1, insertion candidate
-      // reaches insPrev; furthest into the old text wins, deletion on ties.
       let x = -1;
       if (delPrev >= 0 && delPrev < n) x = delPrev + 1;
       if (insPrev >= 0 && insPrev - k <= m && insPrev > x) x = insPrev;
@@ -290,15 +603,116 @@ function middleRuns(A, a0, na, B, b0, nb, dub) {
       V[rowOff + idx] = x;
       if (x === n && y === m) { foundD = d; foundK = k; foundX = x; break; }
     }
+    cLos[d] = rangeLo;
+    cHis[d] = rangeHi;
+    if (foundD >= 0) break;
+    // Guards just outside the computed range, read as predecessors by
+    // the next row.
+    if (rangeLo - 2 >= bandLo) V[rowOff + ((rangeLo - 2 - bandLo) >> 1)] = -1;
+    if (rangeHi + 2 <= bandHi) V[rowOff + ((rangeHi + 2 - bandLo) >> 1)] = -1;
+    // Shrink to the live diagonal span for the next row. The deadness
+    // test is inlined with pointer walks over the anchor arrays (x and y
+    // move slowly along a row edge, so the walks are amortized O(1)).
+    let nLo = rangeLo;
+    let nHi = rangeHi;
+    if (bd !== null && bd !== undefined) {
+      const anchI = bd.anchI;
+      const anchJ = bd.anchJ;
+      const tlen = bd.tlen;
+      const combAPref = bd.combAPref;
+      const combBPref = bd.combBPref;
+      const hpa = bd.heavyPrefA;
+      const hpb = bd.heavyPrefB;
+      const heavyN = bd.heavyN;
+      const rem = dub - d;
+      // Binary-search the pointer starts once, then walk.
+      let p1 = 0;
+      let p2 = 0;
+      {
+        const x0 = V[rowOff + ((rangeLo - bandLo) >> 1)];
+        if (x0 > 0) {
+          let lo = 0;
+          let hi = tlen;
+          while (lo < hi) { const mid = (lo + hi) >> 1; if (anchI[mid] < x0) lo = mid + 1; else hi = mid; }
+          p1 = lo;
+          const y0 = x0 - rangeLo;
+          lo = 0; hi = tlen;
+          while (lo < hi) { const mid = (lo + hi) >> 1; if (anchJ[mid] < y0) lo = mid + 1; else hi = mid; }
+          p2 = lo;
+        }
+      }
+      while (nLo <= rangeHi) {
+        const x = V[rowOff + ((nLo - bandLo) >> 1)];
+        if (x >= 0) {
+          const y = x - nLo;
+          while (p1 < tlen && anchI[p1] < x) p1++;
+          while (p1 > 0 && anchI[p1 - 1] >= x) p1--;
+          while (p2 < tlen && anchJ[p2] < y) p2++;
+          while (p2 > 0 && anchJ[p2 - 1] >= y) p2--;
+          const anchSuf = tlen - (p1 > p2 ? p1 : p2);
+          const movedA = combAPref[n] - combAPref[x];
+          const movedB = combBPref[m] - combBPref[y];
+          let heavyMin = 0;
+          for (let h = 0; h < heavyN; h++) {
+            const ca = hpa[h][n] - hpa[h][x];
+            const cb = hpb[h][m] - hpb[h][y];
+            heavyMin += ca < cb ? ca : cb;
+          }
+          const lb = anchSuf + heavyMin + (movedA < movedB ? movedA : movedB);
+          if (!(x + rem + lb < n || y + rem + lb < m)) break;
+        }
+        nLo += 2;
+      }
+      p1 = tlen;
+      p2 = tlen;
+      {
+        const x0 = V[rowOff + ((rangeHi - bandLo) >> 1)];
+        if (x0 > 0) {
+          let lo = 0;
+          let hi = tlen;
+          while (lo < hi) { const mid = (lo + hi) >> 1; if (anchI[mid] < x0) lo = mid + 1; else hi = mid; }
+          p1 = lo;
+          const y0 = x0 - rangeHi;
+          lo = 0; hi = tlen;
+          while (lo < hi) { const mid = (lo + hi) >> 1; if (anchJ[mid] < y0) lo = mid + 1; else hi = mid; }
+          p2 = lo;
+        }
+      }
+      while (nHi >= rangeLo) {
+        const x = V[rowOff + ((nHi - bandLo) >> 1)];
+        if (x >= 0) {
+          const y = x - nHi;
+          while (p1 > 0 && anchI[p1 - 1] >= x) p1--;
+          while (p1 < tlen && anchI[p1] < x) p1++;
+          while (p2 > 0 && anchJ[p2 - 1] >= y) p2--;
+          while (p2 < tlen && anchJ[p2] < y) p2++;
+          const anchSuf = tlen - (p1 > p2 ? p1 : p2);
+          const movedA = combAPref[n] - combAPref[x];
+          const movedB = combBPref[m] - combBPref[y];
+          let heavyMin = 0;
+          for (let h = 0; h < heavyN; h++) {
+            const ca = hpa[h][n] - hpa[h][x];
+            const cb = hpb[h][m] - hpb[h][y];
+            heavyMin += ca < cb ? ca : cb;
+          }
+          const lb = anchSuf + heavyMin + (movedA < movedB ? movedA : movedB);
+          if (!(x + rem + lb < n || y + rem + lb < m)) break;
+        }
+        nHi -= 2;
+      }
+    } else {
+      while (nLo <= rangeHi && V[rowOff + ((nLo - bandLo) >> 1)] < 0) nLo += 2;
+      while (nHi >= rangeLo && V[rowOff + ((nHi - bandLo) >> 1)] < 0) nHi -= 2;
+    }
+    if (nLo <= nHi) { liveLo = nLo; liveHi = nHi; }
+    else { liveLo = rangeLo; liveHi = rangeHi; }
+  }
   }
   if (foundD < 0) throw new Error('diff search exhausted');
 
-  // Walk the stored rows backwards, applying the same comparison, so the
-  // retraced path is exactly the one the forward search chose.
   const getV = (d, k) => {
-    const idx = (k - kLos[d]) >> 1;
-    if (idx < 0 || idx >= widths[d] || ((k - d) & 1) !== 0) return -1;
-    return V[offsets[d] + idx];
+    if (k < cLos[d] || k > cHis[d] || ((k - d) & 1) !== 0) return -1;
+    return V[offsets[d] + ((k - kLos[d]) >> 1)];
   };
   const rev = [];
   let d = foundD;
@@ -333,29 +747,14 @@ export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('run expects { old, new } strings');
   }
-  const A = cutLines(input.old);
-  const B = cutLines(input.new);
-  const n = A.length;
-  const m = B.length;
+  const textA = input.old;
+  const textB = input.new;
+  const scanA = scanLines(textA, 0);
+  const scanB = scanLines(textB, 1);
+  const n = scanA.count;
+  const m = scanB.count;
+  const { aIds, bIds, distinct } = internAll(textA, scanA.starts, n, textB, scanB.starts, m);
 
-  // Intern every distinct line to a small integer id; id equality is line
-  // equality because the map keys lines by their exact code units.
-  const ids = new Map();
-  const aIds = new Int32Array(n);
-  const bIds = new Int32Array(m);
-  for (let i = 0; i < n; i++) {
-    let id = ids.get(A[i]);
-    if (id === undefined) { id = ids.size; ids.set(A[i], id); }
-    aIds[i] = id;
-  }
-  for (let i = 0; i < m; i++) {
-    let id = ids.get(B[i]);
-    if (id === undefined) { id = ids.size; ids.set(B[i], id); }
-    bIds[i] = id;
-  }
-  const distinct = ids.size;
-
-  // Longest shared head, then longest shared tail of what remains.
   let head = 0;
   const headCap = n < m ? n : m;
   while (head < headCap && aIds[head] === bIds[head]) head++;
@@ -364,10 +763,9 @@ export function run(input) {
 
   const midNa = n - tail - head;
   const midNb = m - tail - head;
-  const dub = anchorUpperBound(aIds, head, midNa, bIds, head, midNb, distinct);
-  const mid = middleRuns(aIds, head, midNa, bIds, head, midNb, dub);
+  const bound = anchorUpperBound(aIds, head, midNa, bIds, head, midNb, distinct);
+  const mid = middleRuns(aIds, head, midNa, bIds, head, midNb, bound.dub, bound.boundData);
 
-  // Full run list with neighbouring runs of one kind fused.
   const runs = [];
   const pushRun = (kind, count) => {
     if (count <= 0) return;
@@ -379,8 +777,6 @@ export function run(input) {
   for (const r of mid) pushRun(r[0], r[1]);
   pushRun(KEEP, tail);
 
-  // Change blocks: every deletion and insertion between the same pair of
-  // kept lines. Block fields: [oldAt, newAt, delCount, insCount].
   const blocks = [];
   let oi = 0;
   let ni = 0;
@@ -397,7 +793,6 @@ export function run(input) {
     else { blk[3] += count; ni += count; totalIns += count; }
   }
 
-  // Hunks: blocks at most 2*CONTEXT kept lines apart share one.
   const hunks = [];
   for (const blk of blocks) {
     const cur = hunks[hunks.length - 1];
@@ -405,10 +800,12 @@ export function run(input) {
     else hunks.push([blk]);
   }
 
-  // Only a text's last line can lack its newline; it is written with one
-  // and followed by a "%" line.
-  const aBare = n > 0 && !A[n - 1].endsWith('\n');
-  const bBare = m > 0 && !B[m - 1].endsWith('\n');
+  const startsA = scanA.starts;
+  const startsB = scanB.starts;
+  const aBare = n > 0 && textA.charCodeAt(textA.length - 1) !== 10;
+  const bBare = m > 0 && textB.charCodeAt(textB.length - 1) !== 10;
+  const lineA = (i) => textA.slice(startsA[i], startsA[i + 1]);
+  const lineB = (i) => textB.slice(startsB[i], startsB[i + 1]);
   let out = `makefun-diff/1 old=${n} new=${m} hunks=${hunks.length} deleted=${totalDel} inserted=${totalIns}\n`;
   for (const h of hunks) {
     const first = h[0];
@@ -422,24 +819,24 @@ export function run(input) {
     let at = oldFrom;
     for (const blk of h) {
       while (at < blk[0]) {
-        out += '=' + A[at];
+        out += '=' + lineA(at);
         if (aBare && at === n - 1) out += '\n%\n';
         at++;
       }
       for (let i = 0; i < blk[2]; i++) {
         const li = blk[0] + i;
-        out += '-' + A[li];
+        out += '-' + lineA(li);
         if (aBare && li === n - 1) out += '\n%\n';
       }
       for (let i = 0; i < blk[3]; i++) {
         const li = blk[1] + i;
-        out += '+' + B[li];
+        out += '+' + lineB(li);
         if (bBare && li === m - 1) out += '\n%\n';
       }
       at = blk[0] + blk[2];
     }
     while (at < oldTo) {
-      out += '=' + A[at];
+      out += '=' + lineA(at);
       if (aBare && at === n - 1) out += '\n%\n';
       at++;
     }
